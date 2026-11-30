@@ -1,0 +1,27 @@
+# model weights, caches, generated Core ML packages
+models/
+*.gguf
+*.zbonsai
+*.mlpackage/
+*.mlmodelc/
+# build output
+zig-out/
+zig-out-dbg/
+.zig-cache/
+# local environments and backups
+.venv*/
+.backup/
+tools/.backup/
+*.pre-*
+.DS_Store
+__pycache__/
+# compiled microbenchmarks
+bench/lut/bench
+bench/mma/mma_bench
+bench/mm/mm_bench
+bench/mm9/mm9
+bench/fa9/fa9
+bench/entropy/entropy
+# raw agent session logs (contain local paths)
+bench/agent/**/*.jsonl
+bench/agent/**/*.err

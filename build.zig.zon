@@ -1,0 +1,12 @@
+.{
+    .name = .local_infer,
+    .version = "0.1.0",
+    .fingerprint = 0x7cc4c67574862afd,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

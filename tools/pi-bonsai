@@ -1,0 +1,74 @@
+#!/bin/bash
+# pi on the local Bonsai model (9B by default, --27b for the 27B). One command: starts the model server if it is not running,
+# runs pi against it, and stops the server on exit if this script started it.
+# Lean setup: built-in tools, a summarizing grep (pi-bonsai-search.ts), lint-on-edit and edit-miss hints (pi-bonsai-aci.ts),
+# web_search/web_fetch (pi-bonsai-web.ts), no other extensions/skills, short system prompt.
+# Own config dir (~/.pi/agent-bonsai): compaction settings, no extension packages.
+export PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent-bonsai}"
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+PORT="${BONSAI_PORT:-8090}"
+LOG="${BONSAI_LOG:-$HOME/.cache/bonsai-server.log}"
+mkdir -p "$(dirname "$LOG")"
+
+# Default: Ternary Bonsai 2 9B (fast; 64K context, ANE-assisted prefill).
+# `pi-bonsai --27b ...` (or BONSAI_MODEL=27b): Bonsai 2.5 27B, OrcaBonsai uncensored by default
+# (`--27b --standard` for the stock 27B). `--uncensored` alone also selects the 27B (the ablation is 27B-only).
+export BONSAI_MODEL="${BONSAI_MODEL:-9b}"
+while :; do case "${1:-}" in
+  --9b) export BONSAI_MODEL=9b; shift;;
+  --27b) export BONSAI_MODEL=27b; shift;;
+  --standard) export BONSAI_UNCENSORED=0; shift;;
+  --uncensored) export BONSAI_MODEL=27b BONSAI_UNCENSORED=1; shift;;
+  *) break;;
+esac; done
+if [ "$BONSAI_MODEL" = "9b" ]; then export BONSAI_UNCENSORED=0; else export BONSAI_UNCENSORED="${BONSAI_UNCENSORED:-1}"; fi
+# Tool-output caps: the 9B prefills ~250 tok/s (ANE-assisted), so it can afford ~2.5x the 27B's budget.
+if [ "$BONSAI_MODEL" = "9b" ]; then : "${BONSAI_READ_LINES:=250}" "${BONSAI_TOOL_CHARS:=8000}"; else : "${BONSAI_READ_LINES:=150}" "${BONSAI_TOOL_CHARS:=3000}"; fi
+export BONSAI_READ_LINES BONSAI_TOOL_CHARS
+want_mode=standard; [ "$BONSAI_UNCENSORED" = "1" ] && want_mode=uncensored; [ "$BONSAI_MODEL" = "9b" ] && want_mode="$want_mode-9b"
+
+started=""
+if have=$(curl -sf "http://127.0.0.1:$PORT/health" 2>/dev/null); then
+  case "$have" in *"\"mode\": \"$want_mode\""*) ;; *)
+    echo "[pi-bonsai] a model server in a different mode is already running on port $PORT ($have)."
+    echo "[pi-bonsai] quit the other pi-bonsai first, or stop it: pkill -f tools/bonsai_server.py"; exit 1;;
+  esac
+fi
+if ! curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+  echo "[pi-bonsai] starting the Bonsai model server, $want_mode mode (log: $LOG) ..."
+  "$DIR/bonsai-serve.sh" >"$LOG" 2>&1 &
+  started=$!
+  for _ in $(seq 1 180); do
+    curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
+    if ! kill -0 "$started" 2>/dev/null; then
+      echo "[pi-bonsai] server failed to start. Last log lines:"; tail -5 "$LOG"; exit 1
+    fi
+    sleep 1
+  done
+  curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 || { echo "[pi-bonsai] server not ready after 180 s; see $LOG"; kill "$started"; exit 1; }
+  echo "[pi-bonsai] server ready."
+fi
+
+stop_server() {
+  [ -n "$started" ] || return
+  echo "[pi-bonsai] stopping the model server ..."
+  pkill -TERM -P "$started" 2>/dev/null; kill -TERM "$started" 2>/dev/null
+  pkill -TERM -f "zig-out/bin/local-infer .*--serve" 2>/dev/null
+  pkill -TERM -f "tools/bonsai_server.py" 2>/dev/null
+  { wait "$started"; } 2>/dev/null
+}
+trap stop_server EXIT
+trap "exit 130" INT TERM HUP  # closing the terminal window also stops the server
+
+# Thinking: on by default for the 9B (level medium; the server maps "low"/"off" to no thinking on the 9B).
+# BONSAI_THINKING=off|low|medium|high, or pass --thinking yourself, to override. The 27B keeps pi's settings default.
+think=()
+case " $* " in *" --thinking "*|*" --effort "*) ;; *)
+  if [ "$BONSAI_MODEL" = "9b" ]; then think=(--thinking "${BONSAI_THINKING:-medium}");
+  elif [ -n "${BONSAI_THINKING:-}" ]; then think=(--thinking "$BONSAI_THINKING"); fi;;
+esac
+pi --provider bonsai --model "bonsai-$BONSAI_MODEL" "${think[@]}" \
+  --tools read,bash,edit,write,grep,find,ls,web_search,web_fetch,browser --no-extensions --no-skills \
+  -e "$DIR/pi-bonsai-web.ts" -e "$DIR/pi-bonsai-search.ts" -e "$DIR/pi-bonsai-aci.ts" -e "$DIR/pi-bonsai-browser.ts" -e "$DIR/pi-bonsai-stats.ts" \
+  -e "$DIR/pi-bonsai-compact.ts" -e "$DIR/pi-bonsai-caps.ts" \
+  --system-prompt "$(sed -e "s/{{READ_LINES}}/$BONSAI_READ_LINES/g" -e "s/{{TOOL_CHARS}}/$BONSAI_TOOL_CHARS/g" "$DIR/pi-bonsai-system.md")" "$@"

@@ -1,0 +1,12 @@
+[run_safe] start: avail 4462 MB, swap 4283 MB, timeout 180s, layers all
+shape N=17408 K=5120 (gate/up)
+device: Apple M4
+M   | kernel                       | median_us |    min_us |     GB/s |  TFLOPS | perrow_us | speedup |   rel_err |   vs_base | res
+1   | mul_mv_pq2_vt8_f32           |     230.1 |     227.4 |    102.9 |   0.775 |    230.15 |   1.00x |  4.18e-07 |  0.00e+00 | PASS
+1   | mul_mv_q16_mv1_f32           |     386.0 |     384.8 |     50.5 |   0.462 |    386.01 |   0.60x |  6.21e-07 |  7.77e-07 | PASS
+1   | mul_mv_q16_mv1x4_f32         |     388.5 |     386.7 |     50.2 |   0.459 |    388.54 |   0.59x |  6.21e-07 |  7.77e-07 | PASS
+3   | mul_mv_t3_pq2_vt8_f16        |     435.5 |     383.6 |     54.4 |   1.228 |    145.17 |   1.00x |  1.92e-03 |  0.00e+00 | PASS
+3   | mul_mv_q16_t3_f16            |     742.2 |     704.1 |     26.3 |   0.721 |    247.39 |   0.59x |  6.30e-07 |  1.92e-03 | PASS
+3   | mul_mv_q16_t3x4_f16          |     786.6 |     707.1 |     24.8 |   0.680 |    262.20 |   0.55x |  6.30e-07 |  1.92e-03 | PASS
+bench/run_safe.sh: line 118: 80453 Segmentation fault: 11  "$@"
+[run_safe] end: rc 139, 3s, peak RSS 879 MB, swap delta -32 MB

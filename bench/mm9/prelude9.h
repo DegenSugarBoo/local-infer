@@ -1,0 +1,15 @@
+#define N_EMBD 4096u
+#define N_FF 12288u
+#define D_INNER 4096u
+#define Q_DIM 4096u
+#define N_HEAD 16u
+#define N_HEAD_KV 4u
+#define KV_DIM 1024u
+#define GQA 4u
+#define KV_ROWS 2u
+#define N_VH 32u
+#define N_KH 16u
+#define VH_PER_KH 2u
+#define GDN_KOFF 2048u
+#define GDN_VOFF 4096u
+#define HAD_BLK 4096

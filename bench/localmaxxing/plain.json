@@ -1,0 +1,13 @@
+{
+  "hfId": "prism-ml/Ternary-Bonsai-2-9B-gguf",
+  "hardware": {"hwClass": "UNIFIED", "chipVendor": "Apple", "chipFamily": "M4", "chipVariant": "base", "unifiedMemoryGb": 16, "os": "macOS 15"},
+  "engineName": "custom",
+  "engineVersion": "local-infer (Zig 0.17 + Metal, ANE-assisted prefill)",
+  "quantization": "Q2_0",
+  "tokSOut": 40.0,
+  "tokSPrefill": 267.0,
+  "contextLength": 4096,
+  "promptTokens": 512,
+  "outputTokens": 32,
+  "engineFlags": {"flashAttn": true, "mtpEnabled": false, "commandSnippet": "LOCAL_INFER_ANE=models/bonsai2-9b/ane local-infer -m Ternary-Bonsai-2-9B-Q2_0.gguf -c 4096 --bench --bp 512 --bn 32"}
+}
