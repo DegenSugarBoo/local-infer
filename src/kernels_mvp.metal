@@ -2936,6 +2936,109 @@ kernel void mul_mv_t4r8_pq2_vt8_f16(
     }
 }
 
+// 3 token rows, one simdgroup owns the whole 8-row tile. Same decode/accumulation order as t3.
+// Launch 32 x 1 threads per threadgroup, grid (N+7)/8.
+kernel void mul_mv_t3r8_pq2_vt8_f16(
+    device const uint4 * w_qs [[buffer(0)]],
+    device const half2 * w_sc [[buffer(1)]],
+    device const uint4 * x_u4 [[buffer(2)]],
+    device       float * dst  [[buffer(3)]],
+    constant     uint2 & dims [[buffer(4)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]]
+) {
+    const uint K = dims.x, N = dims.y, nb = K / 128u, K8 = K >> 3u;
+    const uint sg_idx = tgpig.x;
+    const uint first_row = sg_idx * 8u;
+    if (first_row >= N) return;
+    const ushort ix = tiisg >> 3, it = tiisg & 7u;
+    device const uint4 * t_qs4 = w_qs + ((uint64_t)sg_idx * nb) * 16u;
+    device const half2 * t_sc2 = w_sc + ((uint64_t)sg_idx * nb) * 4u;
+    float s[8][3];
+    for (int r = 0; r < 8; r++) for (int t = 0; t < 3; t++) s[r][t] = 0.0f;
+    for (uint ib = ix; ib < nb; ib += 4u) {
+        device const uint4 * xua = x_u4 + ib * 16u + it * 2u;
+        device const uint4 * xub = xua + K8;
+        device const uint4 * xuc = xub + K8;
+        uint4 ua0 = xua[0], ua1 = xua[1], ub0 = xub[0], ub1 = xub[1], uc0 = xuc[0], uc1 = xuc[1];
+        uint4 wq0 = t_qs4[(ib * 8u + it) * 2u + 0u];
+        uint4 wq1 = t_qs4[(ib * 8u + it) * 2u + 1u];
+        for (int r = 0; r < 8; r++) {
+            uint w = r < 4 ? wq0[r & 3] : wq1[r & 3];
+            half2 sc = t_sc2[ib * 4u + (uint)(r >> 1)];
+            half2 aa = 0, ab = 0, ac = 0;
+            half2 v0 = (as_type<half2>((w & 0x00030003u) | 0x64006400u) - as_type<half2>(0x64016401u)); aa = fma(v0, as_type<half2>(ua0.x), aa); ab = fma(v0, as_type<half2>(ub0.x), ab); ac = fma(v0, as_type<half2>(uc0.x), ac);
+            half2 v1 = (as_type<half2>((w & 0x000C000Cu) | 0x5C005C00u) - as_type<half2>(0x5C045C04u)); aa = fma(v1, as_type<half2>(ua0.y), aa); ab = fma(v1, as_type<half2>(ub0.y), ab); ac = fma(v1, as_type<half2>(uc0.y), ac);
+            half2 v2 = (as_type<half2>((w & 0x00300030u) | 0x54005400u) - as_type<half2>(0x54105410u)); aa = fma(v2, as_type<half2>(ua0.z), aa); ab = fma(v2, as_type<half2>(ub0.z), ab); ac = fma(v2, as_type<half2>(uc0.z), ac);
+            half2 v3 = (as_type<half2>((w & 0x00C000C0u) | 0x4C004C00u) - as_type<half2>(0x4C404C40u)); aa = fma(v3, as_type<half2>(ua0.w), aa); ab = fma(v3, as_type<half2>(ub0.w), ab); ac = fma(v3, as_type<half2>(uc0.w), ac);
+            half2 v4 = (as_type<half2>((w & 0x03000300u) | 0x44004400u) - as_type<half2>(0x45004500u)); aa = fma(v4, as_type<half2>(ua1.x), aa); ab = fma(v4, as_type<half2>(ub1.x), ab); ac = fma(v4, as_type<half2>(uc1.x), ac);
+            half2 v5 = (as_type<half2>(((w >> 10u) & 0x00030003u) | 0x64006400u) - as_type<half2>(0x64016401u)); aa = fma(v5, as_type<half2>(ua1.y), aa); ab = fma(v5, as_type<half2>(ub1.y), ab); ac = fma(v5, as_type<half2>(uc1.y), ac);
+            half2 v6 = (as_type<half2>(((w >> 10u) & 0x000C000Cu) | 0x5C005C00u) - as_type<half2>(0x5C045C04u)); aa = fma(v6, as_type<half2>(ua1.z), aa); ab = fma(v6, as_type<half2>(ub1.z), ab); ac = fma(v6, as_type<half2>(uc1.z), ac);
+            half2 v7 = (as_type<half2>(((w >> 10u) & 0x00300030u) | 0x54005400u) - as_type<half2>(0x54105410u)); aa = fma(v7, as_type<half2>(ua1.w), aa); ab = fma(v7, as_type<half2>(ub1.w), ab); ac = fma(v7, as_type<half2>(uc1.w), ac);
+            half sr = sc[r & 1];
+            s[r][0] += float((aa.x + aa.y) * sr);
+            s[r][1] += float((ab.x + ab.y) * sr);
+            s[r][2] += float((ac.x + ac.y) * sr);
+        }
+    }
+    for (int r = 0; r < 8; r++) {
+        for (int t = 0; t < 3; t++) {
+            float tot = simd_sum(s[r][t]);
+            if (tiisg == 0 && first_row + (uint)r < N) dst[(uint)t * N + first_row + (uint)r] = tot;
+        }
+    }
+}
+
+// 2 token rows, one simdgroup owns the whole 8-row tile. Same math/order as t2 (x layout identical to t3).
+kernel void mul_mv_t2r8_pq2_vt8_f16(
+    device const uint4 * w_qs [[buffer(0)]],
+    device const half2 * w_sc [[buffer(1)]],
+    device const uint4 * x_u4 [[buffer(2)]],
+    device       float * dst  [[buffer(3)]],
+    constant     uint2 & dims [[buffer(4)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]]
+) {
+    const uint K = dims.x, N = dims.y, nb = K / 128u, K8 = K >> 3u;
+    const uint sg_idx = tgpig.x;
+    const uint first_row = sg_idx * 8u;
+    if (first_row >= N) return;
+    const ushort ix = tiisg >> 3, it = tiisg & 7u;
+    device const uint4 * t_qs4 = w_qs + ((uint64_t)sg_idx * nb) * 16u;
+    device const half2 * t_sc2 = w_sc + ((uint64_t)sg_idx * nb) * 4u;
+    float s[8][2];
+    for (int r = 0; r < 8; r++) for (int t = 0; t < 2; t++) s[r][t] = 0.0f;
+    for (uint ib = ix; ib < nb; ib += 4u) {
+        device const uint4 * xua = x_u4 + ib * 16u + it * 2u;
+        device const uint4 * xub = xua + K8;
+        uint4 ua0 = xua[0], ua1 = xua[1], ub0 = xub[0], ub1 = xub[1];
+        uint4 wq0 = t_qs4[(ib * 8u + it) * 2u + 0u];
+        uint4 wq1 = t_qs4[(ib * 8u + it) * 2u + 1u];
+        for (int r = 0; r < 8; r++) {
+            uint w = r < 4 ? wq0[r & 3] : wq1[r & 3];
+            half2 sc = t_sc2[ib * 4u + (uint)(r >> 1)];
+            half2 aa = 0, ab = 0;
+            half2 v0 = (as_type<half2>((w & 0x00030003u) | 0x64006400u) - as_type<half2>(0x64016401u)); aa = fma(v0, as_type<half2>(ua0.x), aa); ab = fma(v0, as_type<half2>(ub0.x), ab);
+            half2 v1 = (as_type<half2>((w & 0x000C000Cu) | 0x5C005C00u) - as_type<half2>(0x5C045C04u)); aa = fma(v1, as_type<half2>(ua0.y), aa); ab = fma(v1, as_type<half2>(ub0.y), ab);
+            half2 v2 = (as_type<half2>((w & 0x00300030u) | 0x54005400u) - as_type<half2>(0x54105410u)); aa = fma(v2, as_type<half2>(ua0.z), aa); ab = fma(v2, as_type<half2>(ub0.z), ab);
+            half2 v3 = (as_type<half2>((w & 0x00C000C0u) | 0x4C004C00u) - as_type<half2>(0x4C404C40u)); aa = fma(v3, as_type<half2>(ua0.w), aa); ab = fma(v3, as_type<half2>(ub0.w), ab);
+            half2 v4 = (as_type<half2>((w & 0x03000300u) | 0x44004400u) - as_type<half2>(0x45004500u)); aa = fma(v4, as_type<half2>(ua1.x), aa); ab = fma(v4, as_type<half2>(ub1.x), ab);
+            half2 v5 = (as_type<half2>(((w >> 10u) & 0x00030003u) | 0x64006400u) - as_type<half2>(0x64016401u)); aa = fma(v5, as_type<half2>(ua1.y), aa); ab = fma(v5, as_type<half2>(ub1.y), ab);
+            half2 v6 = (as_type<half2>(((w >> 10u) & 0x000C000Cu) | 0x5C005C00u) - as_type<half2>(0x5C045C04u)); aa = fma(v6, as_type<half2>(ua1.z), aa); ab = fma(v6, as_type<half2>(ub1.z), ab);
+            half2 v7 = (as_type<half2>(((w >> 10u) & 0x00300030u) | 0x54005400u) - as_type<half2>(0x54105410u)); aa = fma(v7, as_type<half2>(ua1.w), aa); ab = fma(v7, as_type<half2>(ub1.w), ab);
+            half sr = sc[r & 1];
+            s[r][0] += float((aa.x + aa.y) * sr);
+            s[r][1] += float((ab.x + ab.y) * sr);
+        }
+    }
+    for (int r = 0; r < 8; r++) {
+        for (int t = 0; t < 2; t++) {
+            float tot = simd_sum(s[r][t]);
+            if (tiisg == 0 && first_row + (uint)r < N) dst[(uint)t * N + first_row + (uint)r] = tot;
+        }
+    }
+}
+
 kernel void gdn_conv_silu_tN(
     device const float  * qkv_in   [[buffer(0)]],
     device const float4 * conv_w   [[buffer(1)]],
@@ -3875,4 +3978,24 @@ kernel void ane_unpack_y(device const half * ycm [[buffer(0)]], device float * p
                          constant uint2 & p [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {
     const uint c = tg.x * 64u + lid, t = tg.y;
     proj[(uint64_t)(p.x + t) * N_EMBD + c] = float(ycm[(uint64_t)c * p.y + t]);
+}
+// ycm (1, c0 + c1, 1, T) f16 -> d0 rows [row0..row0+T, c0] + d1 rows [row0..row0+T, c1] f32. p = {row0, T, c0, c1}.
+kernel void ane_unpack_split2(device const half * ycm [[buffer(0)]], device float * d0 [[buffer(1)]],
+                              device float * d1 [[buffer(2)]], constant uint4 & p [[buffer(3)]],
+                              uint2 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {
+    const uint c = tg.x * 64u + lid, t = tg.y, row = p.x + t, T = p.y, c0 = p.z, c1 = p.w;
+    float v = float(ycm[(uint64_t)c * T + t]);
+    if (c < c0) d0[(uint64_t)row * c0 + c] = v;
+    else d1[(uint64_t)row * c1 + (c - c0)] = v;
+}
+// ycm (1, c0 + 2*c1, 1, T) f16 -> d0 [c0], d1 [c1], d2 [c1] f32. p = {row0, T, c0, c1}.
+kernel void ane_unpack_split3(device const half * ycm [[buffer(0)]], device float * d0 [[buffer(1)]],
+                              device float * d1 [[buffer(2)]], device float * d2 [[buffer(3)]],
+                              constant uint4 & p [[buffer(4)]],
+                              uint2 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {
+    const uint c = tg.x * 64u + lid, t = tg.y, row = p.x + t, T = p.y, c0 = p.z, c1 = p.w;
+    float v = float(ycm[(uint64_t)c * T + t]);
+    if (c < c0) d0[(uint64_t)row * c0 + c] = v;
+    else if (c < c0 + c1) d1[(uint64_t)row * c1 + (c - c0)] = v;
+    else d2[(uint64_t)row * c1 + (c - c0 - c1)] = v;
 }

@@ -17,8 +17,15 @@ if [ "${BONSAI_MODEL:-27b}" = "9b" ]; then
   # 9B: KV is only 32 KB/token (8 attention layers), so 64K fits (~6.8 GB with the ANE). pi compacts at ~53K.
   export BONSAI_CTX="${BONSAI_CTX:-65536}"
   # ANE FFN co-processor for prefill (+37% at 0K, +23% at 16K); BONSAI_ANE=0 turns it off (saves ~2.1 GB).
-  # Models: bench/ane9/export9.py -> models/bonsai2-9b/ane (first load compiles for ~75 s, then ~1.5 s).
-  if [ "${BONSAI_ANE:-1}" = "1" ] && [ -d models/bonsai2-9b/ane ]; then export LOCAL_INFER_ANE="$PWD/models/bonsai2-9b/ane"; fi
+  # BONSAI_ANE=fast uses lut6_km FFN+Proj models on 512-row chunks (128 GPU / 384 ANE, up to ~458 tok/s @ 0K).
+  # Models: bench/ane9/export9.py -> models/bonsai2-9b/ane, or export9_fast.py + export9_proj_fast.py -> models/bonsai2-9b/ane-lut6.
+  if [ "${BONSAI_ANE:-1}" = "fast" ] && [ -d models/bonsai2-9b/ane-lut6 ]; then
+    export LOCAL_INFER_ANE="$PWD/models/bonsai2-9b/ane-lut6"
+    export LOCAL_INFER_PCHUNK="${LOCAL_INFER_PCHUNK:-512}"
+    export LOCAL_INFER_ANE_ROWS="${LOCAL_INFER_ANE_ROWS:-384}"
+  elif [ "${BONSAI_ANE:-1}" = "1" ] && [ -d models/bonsai2-9b/ane ]; then
+    export LOCAL_INFER_ANE="$PWD/models/bonsai2-9b/ane"
+  fi
 fi
 if [ "${BONSAI_UNCENSORED:-1}" = "1" ]; then
   export LOCAL_INFER_ABLATE="$PWD/models/orcabonsai-refusal-dir-f32.bin"

@@ -127,6 +127,8 @@ pub const Pipelines = struct {
     attn_flash_pv: *MetalPipeline,
     ane_pack_x: *MetalPipeline,
     ane_unpack_y: *MetalPipeline,
+    ane_unpack_split2: *MetalPipeline,
+    ane_unpack_split3: *MetalPipeline,
     mm_pq2_h64: *MetalPipeline,
     hadamard_fwd_batch_f16: *MetalPipeline,
     pq2_matmul: [4]*MetalPipeline,
@@ -159,6 +161,8 @@ pub const Pipelines = struct {
     mul_mv_t4_pq2_vt8_f16: *MetalPipeline,
     mul_mv_t5_pq2_vt8_f16: *MetalPipeline,
     mul_mv_t4r8_pq2_vt8_f16: *MetalPipeline,
+    mul_mv_t3r8_pq2_vt8_f16: *MetalPipeline,
+    mul_mv_t2r8_pq2_vt8_f16: *MetalPipeline,
     ablate_dir_f32: *MetalPipeline,
     top1_prob_stage1: *MetalPipeline,
     mm_pq2_n128: *MetalPipeline,
@@ -199,6 +203,8 @@ pub const Pipelines = struct {
             .attn_flash_pv = try dev.createPipeline(lib, "attn_gqa_flash_prefill_pv64_rb2"),
             .ane_pack_x = try dev.createPipeline(lib, "ane_pack_x"),
             .ane_unpack_y = try dev.createPipeline(lib, "ane_unpack_y"),
+            .ane_unpack_split2 = try dev.createPipeline(lib, "ane_unpack_split2"),
+            .ane_unpack_split3 = try dev.createPipeline(lib, "ane_unpack_split3"),
             .mm_pq2_h64 = try dev.createPipeline(lib, "mm_pq2_h64"),
             .hadamard_fwd_batch_f16 = try dev.createPipeline(lib, "hadamard_fwd_batch_f16"),
             .pq2_bm8_bk128 = try dev.createPipeline(lib, "mul_mm_pq2_bm8_bk128"),
@@ -236,6 +242,8 @@ pub const Pipelines = struct {
             .mul_mv_t4_pq2_vt8_f16 = try dev.createPipeline(lib, "mul_mv_t4_pq2_vt8_f16"),
             .mul_mv_t5_pq2_vt8_f16 = try dev.createPipeline(lib, "mul_mv_t5_pq2_vt8_f16"),
             .mul_mv_t4r8_pq2_vt8_f16 = try dev.createPipeline(lib, "mul_mv_t4r8_pq2_vt8_f16"),
+            .mul_mv_t3r8_pq2_vt8_f16 = try dev.createPipeline(lib, "mul_mv_t3r8_pq2_vt8_f16"),
+            .mul_mv_t2r8_pq2_vt8_f16 = try dev.createPipeline(lib, "mul_mv_t2r8_pq2_vt8_f16"),
             .ablate_dir_f32 = try dev.createPipeline(lib, "ablate_dir_f32"),
             .top1_prob_stage1 = try dev.createPipeline(lib, "top1_prob_stage1"),
             .mm_pq2_n128 = try dev.createPipeline(lib, "mm_pq2_n128_k32"),
@@ -277,6 +285,8 @@ pub const Pipelines = struct {
         metal_mod.metal_pipeline_destroy(self.attn_flash_pv);
         metal_mod.metal_pipeline_destroy(self.ane_pack_x);
         metal_mod.metal_pipeline_destroy(self.ane_unpack_y);
+        metal_mod.metal_pipeline_destroy(self.ane_unpack_split2);
+        metal_mod.metal_pipeline_destroy(self.ane_unpack_split3);
         metal_mod.metal_pipeline_destroy(self.mm_pq2_h64);
         metal_mod.metal_pipeline_destroy(self.hadamard_fwd_batch_f16);
         metal_mod.metal_pipeline_destroy(self.pq2_bm8_bk128);
@@ -309,6 +319,8 @@ pub const Pipelines = struct {
         metal_mod.metal_pipeline_destroy(self.mul_mv_t4_pq2_vt8_f16);
         metal_mod.metal_pipeline_destroy(self.mul_mv_t5_pq2_vt8_f16);
         metal_mod.metal_pipeline_destroy(self.mul_mv_t4r8_pq2_vt8_f16);
+        metal_mod.metal_pipeline_destroy(self.mul_mv_t3r8_pq2_vt8_f16);
+        metal_mod.metal_pipeline_destroy(self.mul_mv_t2r8_pq2_vt8_f16);
         metal_mod.metal_pipeline_destroy(self.ablate_dir_f32);
         metal_mod.metal_pipeline_destroy(self.top1_prob_stage1);
         metal_mod.metal_pipeline_destroy(self.mm_pq2_n128);
@@ -354,13 +366,13 @@ pub var mm_h16: bool = true;
 var x16_src: ?*MetalBuffer = null;
 /// Prefill chunk capacity (rows). 256-row chunks keep the GPU fed on the N=n_embd matmuls
 /// (9B down/out: 2.05 TFLOPS at 64 rows, 2.74 at 256). LOCAL_INFER_PCHUNK=64|128|192|256 overrides.
-pub const prefill_bm: u32 = 256;
+pub const prefill_bm: u32 = 512;
 fn prefillChunk() usize {
     if (std.c.getenv("LOCAL_INFER_PCHUNK")) |p| {
-        const v = std.fmt.parseInt(usize, std.mem.span(p), 10) catch return prefill_bm;
+        const v = std.fmt.parseInt(usize, std.mem.span(p), 10) catch return 256;
         if (v >= 1 and v <= prefill_bm) return v;
     }
-    return prefill_bm;
+    return 256;
 }
 
 pub const BonsaiModel = struct {
@@ -433,19 +445,29 @@ pub const BonsaiModel = struct {
     /// ANE FFN co-processor (LOCAL_INFER_ANE=<dir of ffn_L<i>_T128.mlmodelc>): on full prefill chunks the
     /// GPU runs the FFN of rows [0, m - ane_rows) while the ANE runs rows [m - ane_rows, m).
     ane_models: [64]?*anyopaque = @splat(null),
+    ane_proj_models: [64]?*anyopaque = @splat(null),
     ane_on: bool = false,
+    ane_proj_on: bool = false,
     ane_rows: u32 = 128,
     p_ane_x: ?*MetalBuffer = null,
     p_ane_y: ?*MetalBuffer = null,
+    p_ane_proj_y: ?*MetalBuffer = null,
     ane_ms: f64 = 0, // wall ms the CPU spent in ANE predictions (stats)
 
     pub fn initAne(self: *BonsaiModel, dir: []const u8) !void {
         const hp = self.hparams;
         if (self.layers.len > self.ane_models.len) return;
+        const pc: u32 = @intCast(prefillChunk());
+        if (std.c.getenv("LOCAL_INFER_ANE_ROWS")) |p| {
+            const v = std.fmt.parseInt(u32, std.mem.span(p), 10) catch self.ane_rows;
+            if (v >= 128 and v <= pc and v % 128 == 0) self.ane_rows = v;
+        }
+        if (self.ane_rows > pc) self.ane_rows = (pc / 128) * 128;
+        if (self.ane_rows == 0) return;
         var pbuf: [1024]u8 = undefined;
         const t0 = aneNowNs();
         for (0..self.layers.len) |li| {
-            const path = try std.fmt.bufPrintSentinel(&pbuf, "{s}/ffn_L{d}_T{d}.mlmodelc", .{ dir, li, self.ane_rows }, 0);
+            const path = try std.fmt.bufPrintSentinel(&pbuf, "{s}/ffn_L{d}_T128.mlmodelc", .{ dir, li }, 0);
             self.ane_models[li] = metal_mod.ane_model_load(path.ptr) orelse {
                 std.debug.print("[ane] missing or bad {s}; ANE FFN disabled\n", .{path});
                 self.deinitAne();
@@ -459,7 +481,35 @@ pub const BonsaiModel = struct {
             pb.* = b;
         }
         self.ane_on = true;
-        std.debug.print("[ane] {d} FFN models loaded in {d} ms ({d} of {d} prefill rows per chunk on the ANE)\n", .{ self.layers.len, @divTrunc(aneNowNs() - t0, 1_000_000), self.ane_rows, prefill_bm });
+        std.debug.print("[ane] {d} FFN models loaded in {d} ms ({d} of {d} prefill rows per chunk on the ANE)\n", .{ self.layers.len, @divTrunc(aneNowNs() - t0, 1_000_000), self.ane_rows, pc });
+
+        const no_proj = if (std.c.getenv("LOCAL_INFER_NO_ANE_PROJ")) |p| p[0] == '1' else false;
+        if (!no_proj) {
+            const tp0 = aneNowNs();
+            var all_proj = true;
+            for (0..self.layers.len) |li| {
+                const path = try std.fmt.bufPrintSentinel(&pbuf, "{s}/proj_L{d}_T128.mlmodelc", .{ dir, li }, 0);
+                self.ane_proj_models[li] = metal_mod.ane_model_load(path.ptr) orelse {
+                    all_proj = false;
+                    break;
+                };
+            }
+            if (all_proj) {
+                const conv_dim = hp.ssm_n_group * hp.ssm_d_state * 2 + hp.ssm_d_inner;
+                const c_max = @max(conv_dim + hp.ssm_d_inner, hp.n_head * hp.head_dim * 2 + hp.n_head_kv * hp.head_dim * 2);
+                const pbytes = @as(usize, c_max) * self.ane_rows * 2;
+                const b = try self.dev.allocShared(pbytes);
+                try self.all_bufs.append(self.alloc, b);
+                self.p_ane_proj_y = b;
+                self.ane_proj_on = true;
+                std.debug.print("[ane] {d} proj models loaded in {d} ms\n", .{ self.layers.len, @divTrunc(aneNowNs() - tp0, 1_000_000) });
+            } else {
+                for (&self.ane_proj_models) |*mp| if (mp.*) |mm| {
+                    metal_mod.ane_model_free(mm);
+                    mp.* = null;
+                };
+            }
+        }
     }
 
     fn deinitAne(self: *BonsaiModel) void {
@@ -467,7 +517,12 @@ pub const BonsaiModel = struct {
             metal_mod.ane_model_free(mm);
             mp.* = null;
         };
+        for (&self.ane_proj_models) |*mp| if (mp.*) |mm| {
+            metal_mod.ane_model_free(mm);
+            mp.* = null;
+        };
         self.ane_on = false;
+        self.ane_proj_on = false;
     }
 
     fn makeWeightRef(gguf: *const GgufFile, cache: ?*const RepackCache, name: []const u8) !WeightRef {
@@ -623,8 +678,7 @@ pub const BonsaiModel = struct {
         const argmax_out = try mkShared(&dev, alloc, &all_bufs, @max(16, n_logits_slots * 4));
         const draft_prob = try mkShared(&dev, alloc, &all_bufs, 64);
 
-        const bm: usize = prefill_bm; // the 1 MB gate offset in p_c holds K for <= 256 rows
-        comptime std.debug.assert(prefill_bm * 1024 * 4 <= 64 * 4096 * 4);
+        const bm: usize = prefillChunk();
         const p_toks = try mkShared(&dev, alloc, &all_bufs, bm * 4);
         const p_hidden = try mkPrivate(&dev, alloc, &all_bufs, bm * hp.n_embd * 4);
         const p_xnorm = try mkPrivate(&dev, alloc, &all_bufs, bm * hp.n_embd * 4);
@@ -1581,47 +1635,67 @@ pub const BonsaiModel = struct {
     /// ready), runs the GPU half in a second one while the ANE runs, and returns a fresh one in cbp.
     fn dispatchBatchFfnAne(self: *BonsaiModel, cbp: **metal_mod.MetalCmdBuf, gpu_ms: *f64, li: usize, post_attn_norm: u64, w_gate: WeightRef, w_up: WeightRef, w_down: WeightRef, m: u32) !void {
         const hp = self.hparams;
-        const ar = self.ane_rows;
+        const ar = @min(self.ane_rows, (m / 128) * 128);
         const mg = m - ar;
+        const n_slices = ar / 128;
+        const slice_bytes: u64 = @as(u64, hp.n_embd) * 128 * 2;
         var cb = cbp.*;
         self.dispatchBatchNorm(cb, post_attn_norm, true, m);
         metal_mod.metal_cmd_barrier(cb);
         self.dispatchBatchHad(cb, self.p_xnorm, self.p_xnorm, self.sign_5120_off, self.p_xhad, hp.n_embd, 0, m);
         metal_mod.metal_cmd_barrier(cb);
-        const pp: [2]u32 = .{ mg, ar };
-        metal_mod.metal_cmd_set_pipeline(cb, self.pipes.ane_pack_x);
-        metal_mod.metal_cmd_set_buffer(cb, self.p_x16, 0, 0);
-        metal_mod.metal_cmd_set_buffer(cb, self.p_ane_x.?, 0, 1);
-        metal_mod.metal_cmd_set_bytes(cb, &pp, @sizeOf([2]u32), 2);
-        metal_mod.metal_cmd_dispatch(cb, hp.n_embd / 64, ar, 1, 64, 1, 1);
+        for (0..n_slices) |si| {
+            const pp: [2]u32 = .{ mg + @as(u32, @intCast(si)) * 128, 128 };
+            metal_mod.metal_cmd_set_pipeline(cb, self.pipes.ane_pack_x);
+            metal_mod.metal_cmd_set_buffer(cb, self.p_x16, 0, 0);
+            metal_mod.metal_cmd_set_buffer(cb, self.p_ane_x.?, @as(u64, si) * slice_bytes, 1);
+            metal_mod.metal_cmd_set_bytes(cb, &pp, @sizeOf([2]u32), 2);
+            metal_mod.metal_cmd_dispatch(cb, hp.n_embd / 64, 128, 1, 64, 1, 1);
+        }
         var ms: f64 = 0;
         metal_mod.metal_cmd_end_and_wait(cb, &ms);
         gpu_ms.* += ms;
 
-        cb = try self.dev.beginCmd(true, false);
-        x16_src = self.p_xhad; // p_x16 still holds the f16 copy of p_xhad (rows 0..m)
-        self.dispatchBatchPq2MatMul(cb, w_gate, self.p_xhad, self.p_a, hp.n_embd, hp.n_ff, mg);
-        x16_src = self.p_xhad;
-        self.dispatchBatchPq2MatMul(cb, w_up, self.p_xhad, self.p_b, hp.n_embd, hp.n_ff, mg);
-        metal_mod.metal_cmd_barrier(cb);
-        self.dispatchBatchHad(cb, self.p_a, self.p_b, self.sign_17408_off, self.p_c, hp.n_ff, 1, mg);
-        metal_mod.metal_cmd_barrier(cb);
-        self.dispatchBatchPq2MatMul(cb, w_down, self.p_c, self.p_proj, hp.n_ff, hp.n_embd, mg);
-        metal_mod.metal_cmd_commit(cb);
+        if (mg > 0) {
+            cb = try self.dev.beginCmd(true, false);
+            x16_src = self.p_xhad; // p_x16 still holds the f16 copy of p_xhad (rows 0..m)
+            self.dispatchBatchPq2MatMul(cb, w_gate, self.p_xhad, self.p_a, hp.n_embd, hp.n_ff, mg);
+            x16_src = self.p_xhad;
+            self.dispatchBatchPq2MatMul(cb, w_up, self.p_xhad, self.p_b, hp.n_embd, hp.n_ff, mg);
+            metal_mod.metal_cmd_barrier(cb);
+            self.dispatchBatchHad(cb, self.p_a, self.p_b, self.sign_17408_off, self.p_c, hp.n_ff, 1, mg);
+            metal_mod.metal_cmd_barrier(cb);
+            self.dispatchBatchPq2MatMul(cb, w_down, self.p_c, self.p_proj, hp.n_ff, hp.n_embd, mg);
+            metal_mod.metal_cmd_commit(cb);
+        }
 
+        const ax_base: [*]u8 = @ptrCast(metal_mod.metal_buffer_contents(self.p_ane_x.?).?);
+        const ay_base: [*]u8 = @ptrCast(metal_mod.metal_buffer_contents(self.p_ane_y.?).?);
         const t0 = aneNowNs();
-        const ok = metal_mod.ane_model_predict(self.ane_models[li].?, metal_mod.metal_buffer_contents(self.p_ane_x.?).?, metal_mod.metal_buffer_contents(self.p_ane_y.?).?, hp.n_embd, hp.n_embd, ar);
+        var ok = true;
+        for (0..n_slices) |si| {
+            const off = si * @as(usize, @intCast(slice_bytes));
+            if (!metal_mod.ane_model_predict(self.ane_models[li].?, ax_base + off, ay_base + off, hp.n_embd, hp.n_embd, 128)) {
+                ok = false;
+                break;
+            }
+        }
         self.ane_ms += @as(f64, @floatFromInt(aneNowNs() - t0)) / 1e6;
-        metal_mod.metal_cmd_wait_release(cb, &ms);
-        gpu_ms.* += ms;
+        if (mg > 0) {
+            metal_mod.metal_cmd_wait_release(cb, &ms);
+            gpu_ms.* += ms;
+        }
 
         cb = try self.dev.beginCmd(true, false);
         if (ok) {
-            metal_mod.metal_cmd_set_pipeline(cb, self.pipes.ane_unpack_y);
-            metal_mod.metal_cmd_set_buffer(cb, self.p_ane_y.?, 0, 0);
-            metal_mod.metal_cmd_set_buffer(cb, self.p_proj, 0, 1);
-            metal_mod.metal_cmd_set_bytes(cb, &pp, @sizeOf([2]u32), 2);
-            metal_mod.metal_cmd_dispatch(cb, hp.n_embd / 64, ar, 1, 64, 1, 1);
+            for (0..n_slices) |si| {
+                const pp: [2]u32 = .{ mg + @as(u32, @intCast(si)) * 128, 128 };
+                metal_mod.metal_cmd_set_pipeline(cb, self.pipes.ane_unpack_y);
+                metal_mod.metal_cmd_set_buffer(cb, self.p_ane_y.?, @as(u64, si) * slice_bytes, 0);
+                metal_mod.metal_cmd_set_buffer(cb, self.p_proj, 0, 1);
+                metal_mod.metal_cmd_set_bytes(cb, &pp, @sizeOf([2]u32), 2);
+                metal_mod.metal_cmd_dispatch(cb, hp.n_embd / 64, 128, 1, 64, 1, 1);
+            }
         } else {
             std.debug.print("[ane] prediction failed at layer {d}; ANE FFN disabled, GPU fallback\n", .{li});
             self.ane_on = false;
@@ -1634,6 +1708,150 @@ pub const BonsaiModel = struct {
             self.dispatchBatchHad(cb, self.p_a, self.p_b, self.sign_17408_off, self.p_c, hp.n_ff, 1, m);
             metal_mod.metal_cmd_barrier(cb);
             self.dispatchBatchPq2MatMul(cb, w_down, self.p_c, self.p_proj, hp.n_ff, hp.n_embd, m);
+        }
+        metal_mod.metal_cmd_barrier(cb);
+        cbp.* = cb;
+    }
+
+    fn dispatchBatchGdnProjAne(self: *BonsaiModel, cbp: **metal_mod.MetalCmdBuf, gpu_ms: *f64, li: usize, w_qkv: WeightRef, w_gate: WeightRef, conv_dim: u32, m: u32) !void {
+        const hp = self.hparams;
+        const ar = @min(self.ane_rows, (m / 128) * 128);
+        const mg = m - ar;
+        const n_slices = ar / 128;
+        const x_slice_bytes: u64 = @as(u64, hp.n_embd) * 128 * 2;
+        const c_out = conv_dim + hp.ssm_d_inner;
+        const y_slice_bytes: u64 = @as(u64, c_out) * 128 * 2;
+        var cb = cbp.*;
+        for (0..n_slices) |si| {
+            const pp: [2]u32 = .{ mg + @as(u32, @intCast(si)) * 128, 128 };
+            metal_mod.metal_cmd_set_pipeline(cb, self.pipes.ane_pack_x);
+            metal_mod.metal_cmd_set_buffer(cb, self.p_x16, 0, 0);
+            metal_mod.metal_cmd_set_buffer(cb, self.p_ane_x.?, @as(u64, si) * x_slice_bytes, 1);
+            metal_mod.metal_cmd_set_bytes(cb, &pp, @sizeOf([2]u32), 2);
+            metal_mod.metal_cmd_dispatch(cb, hp.n_embd / 64, 128, 1, 64, 1, 1);
+        }
+        var ms: f64 = 0;
+        metal_mod.metal_cmd_end_and_wait(cb, &ms);
+        gpu_ms.* += ms;
+
+        if (mg > 0) {
+            cb = try self.dev.beginCmd(true, false);
+            x16_src = self.p_xhad;
+            self.dispatchBatchPq2MatMul(cb, w_qkv, self.p_xhad, self.p_a, hp.n_embd, conv_dim, mg);
+            x16_src = self.p_xhad;
+            self.dispatchBatchPq2MatMul(cb, w_gate, self.p_xhad, self.p_b, hp.n_embd, hp.ssm_d_inner, mg);
+            metal_mod.metal_cmd_commit(cb);
+        }
+
+        const ax_base: [*]u8 = @ptrCast(metal_mod.metal_buffer_contents(self.p_ane_x.?).?);
+        const ay_base: [*]u8 = @ptrCast(metal_mod.metal_buffer_contents(self.p_ane_proj_y.?).?);
+        const t0 = aneNowNs();
+        var ok = true;
+        for (0..n_slices) |si| {
+            const xoff = si * @as(usize, @intCast(x_slice_bytes));
+            const yoff = si * @as(usize, @intCast(y_slice_bytes));
+            if (!metal_mod.ane_model_predict(self.ane_proj_models[li].?, ax_base + xoff, ay_base + yoff, hp.n_embd, c_out, 128)) {
+                ok = false;
+                break;
+            }
+        }
+        self.ane_ms += @as(f64, @floatFromInt(aneNowNs() - t0)) / 1e6;
+        if (mg > 0) {
+            metal_mod.metal_cmd_wait_release(cb, &ms);
+            gpu_ms.* += ms;
+        }
+
+        cb = try self.dev.beginCmd(true, false);
+        if (ok) {
+            for (0..n_slices) |si| {
+                const pp: [4]u32 = .{ mg + @as(u32, @intCast(si)) * 128, 128, conv_dim, hp.ssm_d_inner };
+                metal_mod.metal_cmd_set_pipeline(cb, self.pipes.ane_unpack_split2);
+                metal_mod.metal_cmd_set_buffer(cb, self.p_ane_proj_y.?, @as(u64, si) * y_slice_bytes, 0);
+                metal_mod.metal_cmd_set_buffer(cb, self.p_a, 0, 1);
+                metal_mod.metal_cmd_set_buffer(cb, self.p_b, 0, 2);
+                metal_mod.metal_cmd_set_bytes(cb, &pp, @sizeOf([4]u32), 3);
+                metal_mod.metal_cmd_dispatch(cb, c_out / 64, 128, 1, 64, 1, 1);
+            }
+        } else {
+            std.debug.print("[ane] proj prediction failed at GDN layer {d}; ANE proj disabled\n", .{li});
+            self.ane_proj_on = false;
+            self.dispatchBatchPq2MatMul(cb, w_qkv, self.p_xhad, self.p_a, hp.n_embd, conv_dim, m);
+            self.dispatchBatchPq2MatMul(cb, w_gate, self.p_xhad, self.p_b, hp.n_embd, hp.ssm_d_inner, m);
+        }
+        metal_mod.metal_cmd_barrier(cb);
+        cbp.* = cb;
+    }
+
+    fn dispatchBatchAttnProjAne(self: *BonsaiModel, cbp: **metal_mod.MetalCmdBuf, gpu_ms: *f64, li: usize, w_q: WeightRef, w_k: WeightRef, w_v: WeightRef, m: u32) !void {
+        const hp = self.hparams;
+        const ar = @min(self.ane_rows, (m / 128) * 128);
+        const mg = m - ar;
+        const n_slices = ar / 128;
+        const x_slice_bytes: u64 = @as(u64, hp.n_embd) * 128 * 2;
+        const q2_dim = hp.n_head * hp.head_dim * 2;
+        const kv_dim = hp.n_head_kv * hp.head_dim;
+        const c_out = q2_dim + 2 * kv_dim;
+        const y_slice_bytes: u64 = @as(u64, c_out) * 128 * 2;
+        var cb = cbp.*;
+        for (0..n_slices) |si| {
+            const pp: [2]u32 = .{ mg + @as(u32, @intCast(si)) * 128, 128 };
+            metal_mod.metal_cmd_set_pipeline(cb, self.pipes.ane_pack_x);
+            metal_mod.metal_cmd_set_buffer(cb, self.p_x16, 0, 0);
+            metal_mod.metal_cmd_set_buffer(cb, self.p_ane_x.?, @as(u64, si) * x_slice_bytes, 1);
+            metal_mod.metal_cmd_set_bytes(cb, &pp, @sizeOf([2]u32), 2);
+            metal_mod.metal_cmd_dispatch(cb, hp.n_embd / 64, 128, 1, 64, 1, 1);
+        }
+        var ms: f64 = 0;
+        metal_mod.metal_cmd_end_and_wait(cb, &ms);
+        gpu_ms.* += ms;
+
+        if (mg > 0) {
+            cb = try self.dev.beginCmd(true, false);
+            x16_src = self.p_xhad;
+            self.dispatchBatchPq2MatMul(cb, w_q, self.p_xhad, self.p_a, hp.n_embd, q2_dim, mg);
+            x16_src = self.p_xhad;
+            self.dispatchBatchPq2MatMul(cb, w_k, self.p_xhad, self.p_c, hp.n_embd, kv_dim, mg);
+            x16_src = self.p_xhad;
+            self.dispatchBatchPq2MatMul(cb, w_v, self.p_xhad, self.p_d, hp.n_embd, kv_dim, mg);
+            metal_mod.metal_cmd_commit(cb);
+        }
+
+        const ax_base: [*]u8 = @ptrCast(metal_mod.metal_buffer_contents(self.p_ane_x.?).?);
+        const ay_base: [*]u8 = @ptrCast(metal_mod.metal_buffer_contents(self.p_ane_proj_y.?).?);
+        const t0 = aneNowNs();
+        var ok = true;
+        for (0..n_slices) |si| {
+            const xoff = si * @as(usize, @intCast(x_slice_bytes));
+            const yoff = si * @as(usize, @intCast(y_slice_bytes));
+            if (!metal_mod.ane_model_predict(self.ane_proj_models[li].?, ax_base + xoff, ay_base + yoff, hp.n_embd, c_out, 128)) {
+                ok = false;
+                break;
+            }
+        }
+        self.ane_ms += @as(f64, @floatFromInt(aneNowNs() - t0)) / 1e6;
+        if (mg > 0) {
+            metal_mod.metal_cmd_wait_release(cb, &ms);
+            gpu_ms.* += ms;
+        }
+
+        cb = try self.dev.beginCmd(true, false);
+        if (ok) {
+            for (0..n_slices) |si| {
+                const pp: [4]u32 = .{ mg + @as(u32, @intCast(si)) * 128, 128, q2_dim, kv_dim };
+                metal_mod.metal_cmd_set_pipeline(cb, self.pipes.ane_unpack_split3);
+                metal_mod.metal_cmd_set_buffer(cb, self.p_ane_proj_y.?, @as(u64, si) * y_slice_bytes, 0);
+                metal_mod.metal_cmd_set_buffer(cb, self.p_a, 0, 1);
+                metal_mod.metal_cmd_set_buffer(cb, self.p_c, 0, 2);
+                metal_mod.metal_cmd_set_buffer(cb, self.p_d, 0, 3);
+                metal_mod.metal_cmd_set_bytes(cb, &pp, @sizeOf([4]u32), 4);
+                metal_mod.metal_cmd_dispatch(cb, c_out / 64, 128, 1, 64, 1, 1);
+            }
+        } else {
+            std.debug.print("[ane] proj prediction failed at attn layer {d}; ANE proj disabled\n", .{li});
+            self.ane_proj_on = false;
+            self.dispatchBatchPq2MatMul(cb, w_q, self.p_xhad, self.p_a, hp.n_embd, q2_dim, m);
+            self.dispatchBatchPq2MatMul(cb, w_k, self.p_xhad, self.p_c, hp.n_embd, kv_dim, m);
+            self.dispatchBatchPq2MatMul(cb, w_v, self.p_xhad, self.p_d, hp.n_embd, kv_dim, m);
         }
         metal_mod.metal_cmd_barrier(cb);
         cbp.* = cb;
@@ -1662,6 +1880,8 @@ pub const BonsaiModel = struct {
 
         const conv_dim = hp.ssm_n_group * hp.ssm_d_state * 2 + hp.ssm_d_inner;
         const eps: f32 = hp.rms_eps;
+        const ar_m = @min(self.ane_rows, (m / 128) * 128);
+        const use_ane_m = m >= 128 and (m - ar_m) % 64 == 0 and mm_h16;
 
         for (self.layers, 0..) |layer, li| {
             switch (layer) {
@@ -1683,9 +1903,15 @@ pub const BonsaiModel = struct {
                     }
                     metal_mod.metal_cmd_barrier(cb);
 
-                    if (!sk(1)) self.dispatchBatchPq2MatMul(cb, g.w.attn_qkv, self.p_xhad, self.p_a, hp.n_embd, conv_dim, m);
-                    if (!sk(1)) self.dispatchBatchPq2MatMul(cb, g.w.attn_gate, self.p_xhad, self.p_b, hp.n_embd, hp.ssm_d_inner, m);
-                    metal_mod.metal_cmd_barrier(cb);
+                    if (!sk(1)) {
+                        if (self.ane_proj_on and use_ane_m and self.ane_proj_models[li] != null)
+                            try self.dispatchBatchGdnProjAne(&cb, &ane_gpu_ms, li, g.w.attn_qkv, g.w.attn_gate, conv_dim, m)
+                        else {
+                            self.dispatchBatchPq2MatMul(cb, g.w.attn_qkv, self.p_xhad, self.p_a, hp.n_embd, conv_dim, m);
+                            self.dispatchBatchPq2MatMul(cb, g.w.attn_gate, self.p_xhad, self.p_b, hp.n_embd, hp.ssm_d_inner, m);
+                            metal_mod.metal_cmd_barrier(cb);
+                        }
+                    } else metal_mod.metal_cmd_barrier(cb);
 
                     const conv_m: [3]u32 = .{ conv_dim, m, if (all_ids != null and g.conv_checkpoints != null) @min(7, m - 1) else 0 };
                     metal_mod.metal_cmd_set_pipeline(cb, self.pipes.gdn_conv_silu_batch);
@@ -1734,7 +1960,7 @@ pub const BonsaiModel = struct {
                     metal_mod.metal_cmd_barrier(cb);
 
                     if (!sk(4)) {
-                        if (self.ane_on and m == prefill_bm and mm_h16 and self.ane_models[li] != null)
+                        if (self.ane_on and use_ane_m and self.ane_models[li] != null)
                             try self.dispatchBatchFfnAne(&cb, &ane_gpu_ms, li, g.w.post_attn_norm, g.w.ffn_gate, g.w.ffn_up, g.w.ffn_down, m)
                         else
                             self.dispatchBatchFfn(cb, g.w.post_attn_norm, g.w.ffn_gate, g.w.ffn_up, g.w.ffn_down, m);
@@ -1746,14 +1972,20 @@ pub const BonsaiModel = struct {
                     self.dispatchBatchHad(cb, self.p_xnorm, self.p_xnorm, self.sign_5120_off, self.p_xhad, hp.n_embd, 0, m);
                     metal_mod.metal_cmd_barrier(cb);
 
-                    if (!sk(2)) self.dispatchBatchPq2MatMul(cb, a.w.attn_q, self.p_xhad, self.p_a, hp.n_embd, hp.n_head * hp.head_dim * 2, m);
-                    if (!sk(2)) self.dispatchBatchPq2MatMul(cb, a.w.attn_k, self.p_xhad, self.p_c, hp.n_embd, hp.n_head_kv * hp.head_dim, m);
-                    if (!sk(2)) self.dispatchBatchPq2MatMul(cb, a.w.attn_v, self.p_xhad, self.p_d, hp.n_embd, hp.n_head_kv * hp.head_dim, m);
-                    metal_mod.metal_cmd_barrier(cb);
+                    if (!sk(2)) {
+                        if (self.ane_proj_on and use_ane_m and self.ane_proj_models[li] != null)
+                            try self.dispatchBatchAttnProjAne(&cb, &ane_gpu_ms, li, a.w.attn_q, a.w.attn_k, a.w.attn_v, m)
+                        else {
+                            self.dispatchBatchPq2MatMul(cb, a.w.attn_q, self.p_xhad, self.p_a, hp.n_embd, hp.n_head * hp.head_dim * 2, m);
+                            self.dispatchBatchPq2MatMul(cb, a.w.attn_k, self.p_xhad, self.p_c, hp.n_embd, hp.n_head_kv * hp.head_dim, m);
+                            self.dispatchBatchPq2MatMul(cb, a.w.attn_v, self.p_xhad, self.p_d, hp.n_embd, hp.n_head_kv * hp.head_dim, m);
+                            metal_mod.metal_cmd_barrier(cb);
+                        }
+                    } else metal_mod.metal_cmd_barrier(cb);
 
                     const pos_rope: [2]u32 = .{ start_pos, hp.rope_dim_count };
                     const rp_params: [2]f32 = .{ eps, hp.rope_freq_base };
-                    const gate_byte_off: u64 = 64 * 4096 * 4;
+                    const gate_byte_off: u64 = @as(u64, m) * hp.n_head_kv * hp.head_dim * 4;
                     metal_mod.metal_cmd_set_pipeline(cb, self.pipes.attn_prep_norm_rope_kv_batch);
                     metal_mod.metal_cmd_set_buffer(cb, self.p_a, 0, 0);
                     metal_mod.metal_cmd_set_buffer(cb, self.p_c, 0, 1);
@@ -1842,7 +2074,7 @@ pub const BonsaiModel = struct {
                     metal_mod.metal_cmd_barrier(cb);
 
                     if (!sk(4)) {
-                        if (self.ane_on and m == prefill_bm and mm_h16 and self.ane_models[li] != null)
+                        if (self.ane_on and use_ane_m and self.ane_models[li] != null)
                             try self.dispatchBatchFfnAne(&cb, &ane_gpu_ms, li, a.w.post_attn_norm, a.w.ffn_gate, a.w.ffn_up, a.w.ffn_down, m)
                         else
                             self.dispatchBatchFfn(cb, a.w.post_attn_norm, a.w.ffn_gate, a.w.ffn_up, a.w.ffn_down, m);
@@ -1999,7 +2231,23 @@ pub const BonsaiModel = struct {
         defer self.maybeAblate(cb, y_buf, n, n_tok);
         const dims: [2]u32 = .{ k, n };
         const pb = self.pq2_buf.?;
-        if (n_tok == 2) {
+        if (n_tok == 2 and t4r8_enabled) {
+            metal_mod.metal_cmd_set_pipeline(cb, self.pipes.mul_mv_t2r8_pq2_vt8_f16);
+            metal_mod.metal_cmd_set_buffer(cb, pb, w.pq2_qs_off, 0);
+            metal_mod.metal_cmd_set_buffer(cb, pb, w.pq2_sc_off, 1);
+            metal_mod.metal_cmd_set_buffer(cb, x_buf, 0, 2);
+            metal_mod.metal_cmd_set_buffer(cb, y_buf, 0, 3);
+            metal_mod.metal_cmd_set_bytes(cb, &dims, @sizeOf([2]u32), 4);
+            metal_mod.metal_cmd_dispatch(cb, (n + 7) / 8, 1, 1, 32, 1, 1);
+        } else if (n_tok == 3 and t4r8_enabled) {
+            metal_mod.metal_cmd_set_pipeline(cb, self.pipes.mul_mv_t3r8_pq2_vt8_f16);
+            metal_mod.metal_cmd_set_buffer(cb, pb, w.pq2_qs_off, 0);
+            metal_mod.metal_cmd_set_buffer(cb, pb, w.pq2_sc_off, 1);
+            metal_mod.metal_cmd_set_buffer(cb, x_buf, 0, 2);
+            metal_mod.metal_cmd_set_buffer(cb, y_buf, 0, 3);
+            metal_mod.metal_cmd_set_bytes(cb, &dims, @sizeOf([2]u32), 4);
+            metal_mod.metal_cmd_dispatch(cb, (n + 7) / 8, 1, 1, 32, 1, 1);
+        } else if (n_tok == 2) {
             metal_mod.metal_cmd_set_pipeline(cb, self.pipes.mul_mv_t2_pq2_vt8_f32);
             metal_mod.metal_cmd_set_buffer(cb, pb, w.pq2_qs_off, 0);
             metal_mod.metal_cmd_set_buffer(cb, pb, w.pq2_sc_off, 1);

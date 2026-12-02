@@ -1,16 +1,16 @@
 # Ternary Bonsai 2.5 27B — Zig + Metal progress
 
-## Current scoreboard — Ternary Bonsai 2 9B (pi-bonsai default), 16 GB fanless M4 MacBook Air (as of 2026-11-27)
+## Current scoreboard — Ternary Bonsai 2 9B (pi-bonsai default), 16 GB fanless M4 MacBook Air (as of 2026-12-02)
 
-| Metric | llama.cpp | ours | Source |
-|---|---:|---:|---|
-| Prefill pp512 @ depth 0 | 188 | **267** (GPU+ANE; 194 GPU-only) | Iter 25 |
-| Prefill pp512 @ depth 4096 | 171 | **246** | Iter 25 |
-| Prefill pp512 @ depth 16384 | 150 | **196** | Iter 25 |
-| Decode, short chat | 31.9 (tg64) | 41.5 plain, **72.8** MTP d3 | Iter 22 |
-| Decode, edit task (copy-heavy) | — | **109.5** MTP | Iter 22 |
-| Decode at 10K context | — | **89.5** MTP | Iter 22 |
-| Context | — | **64K** (pi compacts at ~53K) | Iter 25, 27 |
+| Metric | llama.cpp | ours (exact) | ours (`lut6_km` ANE) | Source |
+|---|---:|---:|---:|---|
+| Prefill pp512 @ depth 0 | 188 | **267** (GPU+ANE; 194 GPU-only) | **458.4** (512-chunk, 128 GPU / 384 ANE, FFN+Proj) | Iter 25, 28 |
+| Prefill pp512 @ depth 4096 | 171 | **246** | **382.6** | Iter 25, 28 |
+| Prefill pp512 @ depth 16384 | 150 | **196** | **285.6** | Iter 25, 28 |
+| Decode, short chat | 31.9 (tg64) | 41.5 plain, **72.8** MTP d3 | same | Iter 22 |
+| Decode, edit task (copy-heavy) | — | **109.5** MTP | same | Iter 22 |
+| Decode at 10K context | — | **89.5** MTP | same | Iter 22 |
+| Context | — | **64K** (pi compacts at ~53K) | **64K** | Iter 25, 27 |
 
 Efficiency: GPU prefill runs at ~80% of the measured f16 MMA peak (~3.55 TFLOPS); decode reaches ~85–90% of memory bandwidth.
 
@@ -487,3 +487,28 @@ Grounded in SWE-agent's agent-computer-interface results (summarized search, win
   - Kept from agent-browser and Playwright MCP: a persistent session, batched actions, and `snapshot` with @e refs for interactive elements only.
   - Added for canvas games: an ASCII canvas picture with a color legend, `eval` for JS state, key/hold, and console errors after every call.
   - Tested offline (fill, click, text, a moving canvas picture, an uncaught error). The 9B has not used it yet.
+
+## Iteration 28 — `lut6_km` ANE FFN + GDN/Attn projection offload: pp512 458 tok/s (2.44× llama.cpp) (2026-12-02)
+- **Decode quick wins (`r8` verify + 9B MTP cost table):**
+  - Ported the 8-rows-per-simdgroup layout (`mul_mv_t2r8_pq2_vt8_f16`, `mul_mv_t3r8_pq2_vt8_f16` in `src/kernels_mvp.metal`, wired in `src/model.zig`). Bit-identical `GEN_IDS` across `--mtp-drafts 1/2/3` in 4-layer slice and full 9B A/B (`60.23 → 61.12` tok/s on our chat prompt, 3-row verify `-6%`).
+  - Added 9B-specific MTP `vcost` (`0, 26, 26, 28.5, 35.5`) and `draft_cost = 12` in `src/main.zig` (`n_layers <= 32`), preserving `LOCAL_INFER_VCOST`.
+- **Ruled-out levers (standalone microbenchmarks):**
+  - **`PQ1_58` (5 trits/byte decode, `bench/pq158/`):** packed 128-K block into 208 B + 16 B scales (224 B vs 272 B = 17.6% less DRAM traffic). On M4 at `M=1` (`12288×4096` rotated across 384 MB): baseline `mv_pq2_vt8` `140 µs` (95.4 GB/s) vs arithmetic unpack `276 µs` (1.95× slower) and TG LUT unpack `191 µs` (1.36× slower). Unpack cost exceeds DRAM savings; dropped.
+  - **Factored 64×64 Hadamard on ANE (`bench/ane9/test_had64.py`):** dense `13.53 → 12.83 ms` (`-0.70 ms/layer`, `rel_l2 4.12e-3`), too small to export alone.
+  - **Exact `constexpr_blockwise_shift_scale` (`w4_blk128`/`w8_blk128` in `bench/ane9/test_fast_fmt.py`):** fell back to CPU (`~11.4 ms`, no gain).
+  - **4-bit k-means LUT (`lut4_km` in `bench/ane9/test_lut4_opt.py`):** `4.93 ms`, 78 MB/layer, `rel_l2 2.13e-2` (dropped for accuracy).
+- **Breakthrough — `lut6_km` (k-means 6-bit per-tensor LUT + FP16 per-row max scale):**
+  - Because `max/min` block scale ratio within a row is median `1.32`, 31 symmetric positive k-means centroids (`uint6` `constexpr_lut_to_dense`, 63 levels) + per-row `rmax` hits the M4 ANE fast path with **100% ANE placement** (`MLComputePlan` checked):
+    - Layer 0 full FFN (`T=128`): `4.52 ms` (**8.55 TFLOPS**, 3.0× faster than `13.62 ms` exact `slice`), `rel_l2 7.46e-3` (vs `6.15e-3` exact).
+    - Layer 0 GDN `qkv+gate` (`12288×4096`, `T=128`): `3.02 ms` (4.27 TFLOPS, `rel_l2 3.63e-3`, 36 MB).
+    - Layer 3 Attn `q+k+v` (`10240×4096`, `T=128`): `2.11 ms` (5.08 TFLOPS, `rel_l2 5.48e-3`, 30 MB).
+- **Engine integration (`src/model.zig`, `src/kernels_mvp.metal`, `bench/ane9/export9_fast.py`, `export9_proj_fast.py`):**
+  - Multi-slice `T=128` ANE FFN + `prefill_bm = 512` (`LOCAL_INFER_PCHUNK=512`, `LOCAL_INFER_ANE_ROWS=384`, dynamic `gate_byte_off`), plus tail-chunk ANE guard fix.
+  - ANE offload for GDN (`qkv+gate`) and Attention (`q+k+v`) input projections (`dispatchBatchGdnProjAne`, `dispatchBatchAttnProjAne`, `ane_unpack_split2`, `ane_unpack_split3`; `LOCAL_INFER_NO_ANE_PROJ=1` disables).
+  - Wired into `tools/bonsai-serve.sh` as `BONSAI_ANE=fast`.
+- **Full 9B results (`models/bonsai2-9b/ane-lut6`, 512 chunk, 128 GPU / 384 ANE, `run_safe.sh`, 0 MB swap):**
+  - `pp512 @ 0K`: `428.8 / 455.5 / 458.4 tok/s` (vs `259.5 / 263.3 / 266.0` exact ANE here; **2.44× llama.cpp**). Warm ANE load: `~420–556 ms`.
+  - `pp512 @ 4K`: `350.2 / 382.6 tok/s` (vs `224.8 / 232.4` exact ANE; **2.24× llama.cpp**).
+  - `pp512 @ 16K`: `282.3 / 285.6 tok/s` (**1.90× llama.cpp**).
+  - Peak extra wired: `8,142–8,673 MB` (vs `4,926–5,172 MB` exact ANE), `0 MB` swap delta.
+  - Quality (809-token Qwen chat prompt, 64 greedy tokens): `lut6_km` FFN-only (`0/256`) matched **64/64** tokens identically; `lut6_km` FFN+Proj (`128/384`) matched **62/64** tokens identically (only `"Ternary Matrices"` → `"Ternary Weights"` at tokens 35–36).

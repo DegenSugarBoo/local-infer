@@ -94,7 +94,12 @@ var draft_cost: f32 = 20;
 // Calibration: per draft position, 10 probability bins of (proposed, accepted).
 var calib: [3][10][2]u32 = std.mem.zeroes([3][10][2]u32);
 
-fn adaptInit() void {
+// 9B (32 layers) costs measured from --mtp-profile on the M4 Air: verify 2/3/4 rows, draft chain.
+fn adaptInit(n_layers: u32) void {
+    if (n_layers <= 32) {
+        vcost = .{ 0, 26, 26, 28.5, 35.5 };
+        draft_cost = 12;
+    }
     if (std.c.getenv("LOCAL_INFER_MM128")) |v| model_mod.mm_n128_off = (v[0] == '0');
     if (std.c.getenv("LOCAL_INFER_MMH16")) |v| model_mod.mm_h16 = (v[0] != '0');
     if (std.c.getenv("LOCAL_INFER_ADAPT")) |v| adapt_on = !(v[0] == '0');
@@ -810,7 +815,7 @@ pub fn main(init: std.process.Init) !void {
         max_ctx = bench_d + bench_p + bench_n + 64;
     }
     memoryGuard(&gguf, cache_ptr, &max_ctx, mtp_path != null, mtp_drafts, @intCast(prompt_ids.len), n_gen, max_ctx_auto);
-    adaptInit();
+    adaptInit(gguf.hparams.n_layers);
     var model = try model_mod.BonsaiModel.init(gpa, dev, &gguf, cache_ptr, max_ctx, mtp_path, mtp_drafts, no_residency_set, lookup_width, io);
     defer model.deinit();
     if (std.c.getenv("LOCAL_INFER_ANE")) |d| {

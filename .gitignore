@@ -22,6 +22,7 @@ bench/mm/mm_bench
 bench/mm9/mm9
 bench/fa9/fa9
 bench/entropy/entropy
+bench/pq158/bench_pq158
 # raw agent session logs (contain local paths)
 bench/agent/**/*.jsonl
 bench/agent/**/*.err
